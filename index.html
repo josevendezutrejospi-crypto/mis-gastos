@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="description" content="Registra tus gastos en 2 pasos (categoría y monto) y guárdalos organizados en carpetas y archivos en tu teléfono." />
+  <meta name="theme-color" content="#0f766e" />
+  <title>MisGastos — Registro y Carpetas</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+            <line x1="12" y1="11" x2="12" y2="17"></line>
+            <line x1="9" y1="14" x2="15" y2="14"></line>
+          </svg>
+        </div>
+        <div class="grow">
+          <h1>MisGastos</h1>
+          <p id="header-subtitle">Hoy: S/ 0.00 · 0 registros</p>
+        </div>
+      </div>
+      <button id="btn-quick-save" type="button" class="btn btn-outline btn-sm">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+          <polyline points="7 10 12 15 17 10"></polyline>
+          <line x1="12" y1="15" x2="12" y2="3"></line>
+        </svg>
+        <span>Guardar archivo</span>
+      </button>
+    </header>
+
+    <nav class="desktop-nav" aria-label="Navegación principal">
+      <button data-tab="registrar" class="nav-btn active" type="button">Registrar</button>
+      <button data-tab="carpetas" class="nav-btn" type="button">Carpetas</button>
+      <button data-tab="resumen" class="nav-btn" type="button">Resumen</button>
+      <button data-tab="archivos" class="nav-btn" type="button">Archivos</button>
+    </nav>
+
+    <div id="linked-banner" class="linked-banner hidden">
+      <div class="row grow" style="min-width:0">
+        <span class="dot-live"></span>
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Auto-guardando en carpeta: <strong id="linked-folder-name"></strong></span>
+      </div>
+      <button id="btn-unlink-folder" type="button" class="btn-link">Desvincular</button>
+    </div>
+
+    <main id="main-content" class="fade-in"></main>
+  </div>
+
+  <nav class="mobile-nav" aria-label="Navegación móvil">
+    <button data-tab="registrar" class="mob-nav-btn active" type="button">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+      <span>Registrar</span>
+    </button>
+    <button data-tab="carpetas" class="mob-nav-btn" type="button">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+      <span>Carpetas</span>
+    </button>
+    <button data-tab="resumen" class="mob-nav-btn" type="button">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+      <span>Resumen</span>
+    </button>
+    <button data-tab="archivos" class="mob-nav-btn" type="button">
+      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+      <span>Archivos</span>
+    </button>
+  </nav>
+
+  <div id="modal-root" class="modal-root hidden">
+    <div id="modal-backdrop" class="modal-backdrop"></div>
+    <div id="modal-panel" class="modal-panel"></div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <input id="file-import-input" type="file" accept=".json,.csv,.txt" class="hidden" />
+
+  <script src="./app.js"></script>
+</body>
+</html>

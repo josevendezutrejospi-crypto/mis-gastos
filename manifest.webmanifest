@@ -1,0 +1,18 @@
+{
+  "name": "MisGastos — Registro y Carpetas",
+  "short_name": "MisGastos",
+  "description": "Registra tus gastos en 2 pasos y guárdalos en carpetas y archivos en tu teléfono.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#f6f7f5",
+  "theme_color": "#0f766e",
+  "lang": "es",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
