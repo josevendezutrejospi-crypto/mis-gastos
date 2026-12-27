@@ -1,4 +1,4 @@
-const CACHE_NAME = 'misgastos-cache-v1';
+const CACHE_NAME = 'misgastos-cache-v2';
 const ASSETS = [
   './',
   './index.html',

@@ -2,6 +2,9 @@
   'use strict';
 
   const STORAGE_KEY = 'misgastos_v1_data';
+  const FS_DB_NAME = 'misgastos_fs_db';
+  const FS_STORE = 'handles';
+  const FS_KEY = 'rootDir';
 
   const DEFAULT_CATEGORIES = [
     { id: 'transporte', name: 'Transporte', emoji: '🚌', colorVar: '--c1', suggestions: ['Micro / Combi', 'Taxi / App', 'Metro / Tren', 'Gasolina', 'Pasaje', 'Estacionamiento'] },
@@ -41,7 +44,11 @@
   let openFolderId = null;
   let summaryMonth = currentMonthISO();
   let useKeypad = false;
-  let directoryHandle = null;
+
+  // Folder sync state (persisted handle via IndexedDB)
+  let baseDirHandle = null;     // User-selected parent folder
+  let appDirHandle = null;      // Auto-created `MisGastos/` folder inside parent (or parent itself if named MisGastos)
+  let dirPermissionState = 'none'; // 'none' | 'prompt' | 'granted'
 
   function todayISO() {
     const d = new Date();
@@ -59,6 +66,8 @@
         const parsed = JSON.parse(raw);
         return {
           currency: parsed.currency || 'PEN',
+          setupDone: Boolean(parsed.setupDone),
+          autoDownloadTxt: Boolean(parsed.autoDownloadTxt),
           categories: Array.isArray(parsed.categories) && parsed.categories.length
             ? parsed.categories
             : DEFAULT_CATEGORIES.map((c) => ({ ...c })),
@@ -70,6 +79,8 @@
     }
     return {
       currency: 'PEN',
+      setupDone: false,
+      autoDownloadTxt: false,
       categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
       expenses: []
     };
@@ -83,6 +94,189 @@
     }
   }
 
+  // ============== IndexedDB helpers for persisting FileSystemDirectoryHandle ==============
+  function openFsDb() {
+    return new Promise((resolve, reject) => {
+      if (!('indexedDB' in window)) return reject(new Error('No IndexedDB'));
+      const req = indexedDB.open(FS_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(FS_STORE)) {
+          db.createObjectStore(FS_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function saveHandleToDb(handle) {
+    try {
+      const db = await openFsDb();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(FS_STORE, 'readwrite');
+        tx.objectStore(FS_STORE).put(handle, FS_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (e) {
+      console.warn('No se pudo guardar referencia de carpeta:', e);
+    }
+  }
+
+  async function loadHandleFromDb() {
+    try {
+      const db = await openFsDb();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(FS_STORE, 'readonly');
+        const req = tx.objectStore(FS_STORE).get(FS_KEY);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function clearHandleFromDb() {
+    try {
+      const db = await openFsDb();
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(FS_STORE, 'readwrite');
+        tx.objectStore(FS_STORE).delete(FS_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (e) {
+      console.warn('No se pudo limpiar carpeta:', e);
+    }
+  }
+
+  async function ensureMisGastosFolder(parentHandle) {
+    if (String(parentHandle.name || '').toLowerCase() === 'misgastos') {
+      return parentHandle;
+    }
+    return await parentHandle.getDirectoryHandle('MisGastos', { create: true });
+  }
+
+  async function restoreSavedFolder() {
+    if (!('showDirectoryPicker' in window)) return;
+    const saved = await loadHandleFromDb();
+    if (!saved || !saved.queryPermission) return;
+    baseDirHandle = saved;
+    try {
+      const perm = await saved.queryPermission({ mode: 'readwrite' });
+      if (perm === 'granted') {
+        appDirHandle = await ensureMisGastosFolder(saved);
+        dirPermissionState = 'granted';
+        state.setupDone = true;
+        saveState();
+        updateLinkedBanner();
+      } else {
+        dirPermissionState = 'prompt';
+        updateLinkedBanner();
+      }
+    } catch (e) {
+      dirPermissionState = 'none';
+      baseDirHandle = null;
+      appDirHandle = null;
+      updateLinkedBanner();
+    }
+  }
+
+  async function requestReconnectFolder() {
+    if (!baseDirHandle) return requestFolderAccessAndCreate();
+    try {
+      const perm = await baseDirHandle.requestPermission({ mode: 'readwrite' });
+      if (perm === 'granted') {
+        appDirHandle = await ensureMisGastosFolder(baseDirHandle);
+        dirPermissionState = 'granted';
+        state.setupDone = true;
+        saveState();
+        await syncAllToLinkedFolder(true);
+        updateLinkedBanner();
+        render();
+        showToast('Carpeta MisGastos reconectada y sincronizada');
+      } else {
+        showToast('No se concedió permiso a la carpeta');
+      }
+    } catch (e) {
+      showToast('Elige la carpeta nuevamente');
+      await requestFolderAccessAndCreate();
+    }
+  }
+
+  async function requestFolderAccessAndCreate() {
+    if (!('showDirectoryPicker' in window)) {
+      state.setupDone = true;
+      saveState();
+      render();
+      showToast('Tu navegador usará descarga directa en Archivos');
+      return;
+    }
+    try {
+      const picked = await window.showDirectoryPicker({
+        mode: 'readwrite',
+        startIn: 'documents'
+      });
+      baseDirHandle = picked;
+      appDirHandle = await ensureMisGastosFolder(picked);
+      dirPermissionState = 'granted';
+      state.setupDone = true;
+      saveState();
+      await saveHandleToDb(picked);
+      await syncAllToLinkedFolder(true);
+      updateLinkedBanner();
+      render();
+      showToast('¡Carpeta MisGastos creada automáticamente!');
+    } catch (err) {
+      if (err && err.name !== 'AbortError') {
+        showToast('No se pudo acceder a la carpeta');
+      }
+    }
+  }
+
+  async function unlinkFolder() {
+    baseDirHandle = null;
+    appDirHandle = null;
+    dirPermissionState = 'none';
+    await clearHandleFromDb();
+    updateLinkedBanner();
+    render();
+    showToast('Carpeta desvinculada');
+  }
+
+  function updateLinkedBanner() {
+    const banner = document.getElementById('linked-banner');
+    if (!banner) return;
+    if (dirPermissionState === 'granted' && appDirHandle) {
+      banner.className = 'linked-banner';
+      banner.innerHTML = `
+        <div class="row grow" style="min-width:0">
+          <span class="dot-live"></span>
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Auto-guardado activo: <strong class="mono">MisGastos/</strong></span>
+        </div>
+        <button id="btn-banner-unlink" type="button" class="btn-link">Cambiar</button>`;
+      document.getElementById('btn-banner-unlink').addEventListener('click', () => {
+        activeTab = 'archivos';
+        render();
+      });
+    } else if (dirPermissionState === 'prompt' && baseDirHandle) {
+      banner.className = 'linked-banner';
+      banner.innerHTML = `
+        <div class="row grow" style="min-width:0">
+          <span class="dot-warn"></span>
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Toca para reconectar <strong>MisGastos/</strong></span>
+        </div>
+        <button id="btn-banner-reconnect" type="button" class="btn btn-primary btn-sm">Conectar</button>`;
+      document.getElementById('btn-banner-reconnect').addEventListener('click', requestReconnectFolder);
+    } else {
+      banner.className = 'linked-banner hidden';
+      banner.innerHTML = '';
+    }
+  }
+
+  // ============== Formatting Helpers ==============
   function getCurrencySymbol() {
     return (CURRENCIES.find((c) => c.code === state.currency) || CURRENCIES[0]).symbol;
   }
@@ -141,6 +335,7 @@
     toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
   }
 
+  // ============== File Builders ==============
   function buildFolderTxt(cat, items) {
     const sorted = [...items].sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || 0) - (a.createdAt || 0));
     const total = sorted.reduce((s, e) => s + Number(e.amount || 0), 0);
@@ -182,9 +377,7 @@
     ];
     state.categories.forEach((cat) => {
       const items = state.expenses.filter((e) => e.categoryId === cat.id);
-      if (items.length > 0) {
-        blocks.push(buildFolderTxt(cat, items), '', '');
-      }
+      if (items.length > 0) blocks.push(buildFolderTxt(cat, items), '', '');
     });
     if (state.expenses.length === 0) blocks.push('Aún no hay gastos registrados.');
     return blocks.join('\r\n');
@@ -207,7 +400,7 @@
   function buildJsonBackup() {
     return JSON.stringify({
       app: 'MisGastos',
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
       currency: state.currency,
       categories: state.categories,
@@ -215,6 +408,56 @@
     }, null, 2);
   }
 
+  async function writeTextFileInDir(dirHandle, filename, content) {
+    const fh = await dirHandle.getFileHandle(filename, { create: true });
+    const writable = await fh.createWritable();
+    await writable.write(content);
+    await writable.close();
+  }
+
+  async function syncCategoryToLinkedFolder(catId) {
+    if (!appDirHandle || dirPermissionState !== 'granted') return;
+    try {
+      const cat = getCategory(catId);
+      const items = state.expenses.filter((e) => e.categoryId === catId);
+      const subDir = await appDirHandle.getDirectoryHandle(sanitizeFolderName(cat.name), { create: true });
+      await writeTextFileInDir(subDir, 'gastos.txt', buildFolderTxt(cat, items));
+      await writeTextFileInDir(subDir, 'gastos.csv', buildCsv(items));
+      await writeTextFileInDir(appDirHandle, 'resumen_completo.txt', buildAllTxt());
+      await writeTextFileInDir(appDirHandle, 'todos_los_gastos.csv', buildCsv(state.expenses));
+      await writeTextFileInDir(appDirHandle, 'respaldo_importable.json', buildJsonBackup());
+    } catch (err) {
+      console.warn('Error syncing category folder:', err);
+    }
+  }
+
+  async function syncAllToLinkedFolder(createEmptyCategories) {
+    if (!appDirHandle || dirPermissionState !== 'granted') return;
+    try {
+      for (const cat of state.categories) {
+        const items = state.expenses.filter((e) => e.categoryId === cat.id);
+        if (createEmptyCategories || items.length > 0) {
+          const subDir = await appDirHandle.getDirectoryHandle(sanitizeFolderName(cat.name), { create: true });
+          await writeTextFileInDir(subDir, 'gastos.txt', buildFolderTxt(cat, items));
+          if (items.length > 0) {
+            await writeTextFileInDir(subDir, 'gastos.csv', buildCsv(items));
+          }
+        }
+      }
+      await writeTextFileInDir(appDirHandle, 'resumen_completo.txt', buildAllTxt());
+      await writeTextFileInDir(appDirHandle, 'todos_los_gastos.csv', buildCsv(state.expenses));
+      await writeTextFileInDir(appDirHandle, 'respaldo_importable.json', buildJsonBackup());
+      await writeTextFileInDir(
+        appDirHandle,
+        'LEEME.txt',
+        'Carpeta creada automáticamente por MisGastos.\r\nCada subcarpeta guarda tus compras y precios en gastos.txt y gastos.csv.\r\nNo borres respaldo_importable.json si quieres restaurar tus datos luego.'
+      );
+    } catch (err) {
+      console.warn('Error syncing all folders:', err);
+    }
+  }
+
+  // ============== Pure-JS ZIP Generator (UTF-8 STORE) ==============
   const crcTable = (function () {
     const table = new Uint32Array(256);
     for (let i = 0; i < 256; i++) {
@@ -336,7 +579,7 @@
 
   function downloadCsvAll() {
     triggerDownload(new Blob([buildCsv(state.expenses)], { type: 'text/csv;charset=utf-8' }), `MisGastos_${todayISO()}.csv`);
-    showToast('Archivo Excel (.csv) guardado');
+    showToast('Excel (.csv) guardado');
   }
 
   function downloadTxtAll() {
@@ -358,7 +601,7 @@
     } else {
       triggerDownload(new Blob([buildFolderTxt(cat, items)], { type: 'text/plain;charset=utf-8' }), `${slug}_${todayISO()}.txt`);
     }
-    showToast(`Carpeta ${cat.name} guardada (.${format})`);
+    showToast(`Guardado ${cat.name} (.${format})`);
   }
 
   async function shareBackupFile() {
@@ -368,10 +611,10 @@
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
         await navigator.share({
           title: 'MisGastos',
-          text: `Mis gastos organizados en carpetas (${state.expenses.length} registros).`,
+          text: `Mis gastos en carpetas (${state.expenses.length} registros).`,
           files: [file]
         });
-        showToast('Archivo compartido correctamente');
+        showToast('Archivo compartido');
       } else {
         downloadFoldersZip();
       }
@@ -380,70 +623,11 @@
     }
   }
 
-  async function linkRealFolder() {
-    if (!('showDirectoryPicker' in window)) {
-      showToast('Tu navegador usará descarga directa (.zip/.txt)');
-      return;
-    }
-    try {
-      directoryHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
-      await syncAllToLinkedFolder();
-      updateLinkedBanner();
-      showToast(`Carpeta vinculada: ${directoryHandle.name}`);
-    } catch (err) {
-      if (err && err.name !== 'AbortError') showToast('No se pudo enlazar la carpeta');
-    }
-  }
-
-  async function writeTextFileInDir(dirHandle, filename, content) {
-    const fh = await dirHandle.getFileHandle(filename, { create: true });
-    const writable = await fh.createWritable();
-    await writable.write(content);
-    await writable.close();
-  }
-
-  async function syncCategoryToLinkedFolder(catId) {
-    if (!directoryHandle) return;
-    try {
-      const cat = getCategory(catId);
-      const items = state.expenses.filter((e) => e.categoryId === catId);
-      const subDir = await directoryHandle.getDirectoryHandle(sanitizeFolderName(cat.name), { create: true });
-      await writeTextFileInDir(subDir, 'gastos.txt', buildFolderTxt(cat, items));
-      await writeTextFileInDir(subDir, 'gastos.csv', buildCsv(items));
-      await writeTextFileInDir(directoryHandle, 'resumen_completo.txt', buildAllTxt());
-      await writeTextFileInDir(directoryHandle, 'respaldo_importable.json', buildJsonBackup());
-    } catch (err) {
-      console.warn('Error syncing folder:', err);
-    }
-  }
-
-  async function syncAllToLinkedFolder() {
-    if (!directoryHandle) return;
-    for (const cat of state.categories) {
-      if (state.expenses.some((e) => e.categoryId === cat.id)) {
-        await syncCategoryToLinkedFolder(cat.id);
-      }
-    }
-    await writeTextFileInDir(directoryHandle, 'resumen_completo.txt', buildAllTxt());
-    await writeTextFileInDir(directoryHandle, 'todos_los_gastos.csv', buildCsv(state.expenses));
-    await writeTextFileInDir(directoryHandle, 'respaldo_importable.json', buildJsonBackup());
-  }
-
-  function updateLinkedBanner() {
-    const banner = document.getElementById('linked-banner');
-    const nameEl = document.getElementById('linked-folder-name');
-    if (directoryHandle) {
-      nameEl.textContent = directoryHandle.name;
-      banner.classList.remove('hidden');
-    } else {
-      banner.classList.add('hidden');
-    }
-  }
-
+  // ============== Import ==============
   function handleFileImport(file) {
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       const text = String(reader.result || '');
       try {
         if (file.name.toLowerCase().endsWith('.json')) {
@@ -457,8 +641,9 @@
               if (!existing.has(e.id)) { state.expenses.push(e); added++; }
             });
             saveState();
+            if (appDirHandle && dirPermissionState === 'granted') await syncAllToLinkedFolder(false);
             render();
-            showToast(`Importados ${added} gastos desde ${file.name}`);
+            showToast(`Importados ${added} gastos`);
             return;
           }
         } else if (file.name.toLowerCase().endsWith('.csv')) {
@@ -491,11 +676,12 @@
             }
           }
           saveState();
+          if (appDirHandle && dirPermissionState === 'granted') await syncAllToLinkedFolder(false);
           render();
-          showToast(`Importados ${added} gastos desde CSV`);
+          showToast(`Importados ${added} gastos`);
           return;
         }
-        showToast('Formato no reconocido. Usa .json o .csv');
+        showToast('Usa un archivo .json o .csv');
       } catch (e) {
         showToast('No se pudo leer el archivo');
       }
@@ -536,15 +722,18 @@
       { categoryId: 'entretenimiento', item: 'Suscripción streaming', amount: 29.90, date: prev, time: '10:00', note: '' }
     ].forEach((s, i) => state.expenses.push({ id: 'demo_' + Date.now() + '_' + i, ...s, createdAt: Date.now() - i * 1000 }));
     saveState();
+    if (appDirHandle && dirPermissionState === 'granted') syncAllToLinkedFolder(false);
     render();
     showToast('Se cargaron 8 gastos de ejemplo');
   }
 
+  // ============== Chrome & Render ==============
   function updateChrome() {
     const todayTotal = state.expenses.filter((e) => e.date === todayISO()).reduce((s, e) => s + Number(e.amount || 0), 0);
-    document.getElementById('header-subtitle').textContent = `Hoy: ${formatMoney(todayTotal)} · ${state.expenses.length} ${state.expenses.length === 1 ? 'registro' : 'registros'}`;
+    document.getElementById('header-subtitle').textContent = `Hoy: ${formatMoney(todayTotal)} · ${state.expenses.length} ${state.expenses.length === 1 ? 'gasto' : 'gastos'}`;
     document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === activeTab));
     document.querySelectorAll('.mob-nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === activeTab));
+    updateLinkedBanner();
   }
 
   function render() {
@@ -568,8 +757,8 @@
   function renderStepper(current) {
     const steps = [
       { n: 1, label: '¿En qué gastas?' },
-      { n: 2, label: 'Monto y compra' },
-      { n: 3, label: 'Guardado' }
+      { n: 2, label: 'Monto' },
+      { n: 3, label: 'Listo' }
     ];
     return `<div class="stepper">${steps.map((s, i) => `
       <div class="step ${i < 2 ? 'expand' : ''}">
@@ -580,7 +769,50 @@
     `).join('')}</div>`;
   }
 
+  // Easy first-time Liquid Glass permission prompt to auto-create MisGastos/
+  function renderEasySetupCard() {
+    const supportsDir = 'showDirectoryPicker' in window;
+    return `
+      <div class="hero-glass fade-in stack" style="gap:16px">
+        <div class="hero-orb-icon">📁</div>
+        <div>
+          <h2 class="hero-title">Tu carpeta automática MisGastos</h2>
+          <p class="hero-sub">
+            ${supportsDir
+              ? 'Toca una vez para permitir acceso a una carpeta (por ejemplo <strong>Documentos</strong>). La app creará automáticamente <strong class="mono">MisGastos/</strong> con una subcarpeta para cada gasto.'
+              : 'En tu teléfono, tus gastos se guardan automáticamente dentro de la app. Además puedes activar la descarga rápida en un toque para guardarlos en Archivos o Descargas.'}
+          </p>
+        </div>
+        <div class="stack" style="gap:10px;max-width:340px;margin:0 auto;width:100%">
+          ${supportsDir ? `
+            <button id="btn-setup-allow" type="button" class="btn btn-primary btn-full">
+              Permitir acceso y crear carpeta
+            </button>
+            <button id="btn-setup-skip" type="button" class="btn btn-outline btn-full" style="padding:11px 16px;font-size:13px">
+              Continuar sin vincular por ahora
+            </button>
+          ` : `
+            <div class="toggle-row" style="text-align:left">
+              <div style="min-width:0">
+                <div style="font-size:13px;font-weight:650">Guardar archivo al registrar</div>
+                <div class="section-sub" style="margin:0">Descarga tu archivo actualizado al guardar</div>
+              </div>
+              <button id="btn-setup-autodl" type="button" class="switch ${state.autoDownloadTxt ? 'on' : ''}" aria-label="Auto-guardar archivo"></button>
+            </div>
+            <button id="btn-setup-start" type="button" class="btn btn-primary btn-full">
+              Empezar a registrar gastos
+            </button>
+          `}
+        </div>
+      </div>`;
+  }
+
   function renderRegistrar() {
+    // Show one-tap setup welcome on first open only
+    if (!state.setupDone && state.expenses.length === 0 && dirPermissionState !== 'granted') {
+      return renderEasySetupCard();
+    }
+
     if (regStep === 1) {
       return `
         <section class="fade-in">
@@ -588,7 +820,7 @@
           <div class="row-between" style="margin-bottom:14px">
             <div>
               <h2 class="section-title">¿En qué vas a gastar?</h2>
-              <p class="section-sub">Elige la carpeta donde se guardará tu compra y su precio.</p>
+              <p class="section-sub">Toca una categoría para guardar tu compra y precio.</p>
             </div>
             <button id="btn-new-cat" type="button" class="btn btn-secondary btn-sm">+ Carpeta</button>
           </div>
@@ -599,8 +831,8 @@
               return `
                 <button type="button" class="cat-card" data-pick-cat="${escapeHtml(cat.id)}">
                   <div class="row-between" style="width:100%">
-                    <span class="cat-emoji">${escapeHtml(cat.emoji)}</span>
-                    <span class="cat-meta tabular">${items.length > 0 ? items.length + ' reg.' : 'Vacía'}</span>
+                    <div class="cat-badge">${escapeHtml(cat.emoji)}</div>
+                    <span class="cat-meta tabular">${items.length > 0 ? items.length + ' reg.' : ''}</span>
                   </div>
                   <div style="min-width:0">
                     <div class="cat-name">${escapeHtml(cat.name)}</div>
@@ -611,7 +843,7 @@
           </div>
           ${state.expenses.length === 0 ? `
             <div class="card row-between" style="margin-top:16px">
-              <span class="section-sub" style="margin:0">¿Quieres ver cómo luce con gastos ya guardados?</span>
+              <span class="section-sub" style="margin:0">¿Quieres probar cómo se ve con gastos?</span>
               <button id="btn-load-demo" type="button" class="btn-link">Cargar ejemplos</button>
             </div>` : ''}
         </section>`;
@@ -622,11 +854,11 @@
       return `
         <section class="fade-in stack">
           ${renderStepper(2)}
-          <div class="card row-between">
+          <div class="card row-between" style="padding:13px 16px">
             <div class="row grow" style="min-width:0">
-              <span class="cat-emoji">${escapeHtml(cat.emoji)}</span>
+              <div class="cat-badge">${escapeHtml(cat.emoji)}</div>
               <div style="min-width:0">
-                <div class="section-sub mono" style="margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">MisGastos / ${escapeHtml(sanitizeFolderName(cat.name))}</div>
+                <div class="section-sub mono" style="margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">MisGastos/${escapeHtml(sanitizeFolderName(cat.name))}</div>
                 <div style="font-size:15px;font-weight:700">${escapeHtml(cat.name)}</div>
               </div>
             </div>
@@ -646,7 +878,7 @@
             <div>
               <div class="row-between" style="margin-bottom:6px">
                 <label for="input-amount" class="field-label" style="margin:0">¿Cuánto costó?</label>
-                <button id="btn-toggle-keypad" type="button" class="btn-link">${useKeypad ? 'Usar teclado normal' : 'Usar teclado numérico'}</button>
+                <button id="btn-toggle-keypad" type="button" class="btn-link">${useKeypad ? 'Teclado normal' : 'Teclado numérico'}</button>
               </div>
               <div class="amount-wrap">
                 <span class="amount-symbol">${escapeHtml(getCurrencySymbol())}</span>
@@ -669,12 +901,12 @@
               </div>
               <div>
                 <label for="input-note" class="field-label-muted">Nota (opcional)</label>
-                <input id="input-note" class="input" type="text" value="${escapeHtml(draftNote)}" placeholder="Lugar o detalle extra" />
+                <input id="input-note" class="input" type="text" value="${escapeHtml(draftNote)}" placeholder="Lugar o detalle" />
               </div>
             </div>
 
             <div id="reg-error" class="error-text hidden"></div>
-            <button id="btn-save-expense" type="button" class="btn btn-primary btn-full">Guardar en carpeta «${escapeHtml(cat.name)}»</button>
+            <button id="btn-save-expense" type="button" class="btn btn-primary btn-full">Guardar en «${escapeHtml(cat.name)}»</button>
           </div>
         </section>`;
     }
@@ -688,16 +920,22 @@
         ${renderStepper(3)}
         <div class="card" style="text-align:center">
           <div class="receipt-check">✓</div>
-          <h2 class="section-title">¡Gasto guardado en su carpeta!</h2>
-          <p class="section-sub">${directoryHandle ? `Actualizado directamente en «${escapeHtml(directoryHandle.name)}».` : 'Guardado en tu dispositivo. Puedes descargarlo como archivo cuando quieras.'}</p>
+          <h2 class="section-title">¡Guardado en su carpeta!</h2>
+          <p class="section-sub">
+            ${dirPermissionState === 'granted' && appDirHandle
+              ? 'Escrito automáticamente en tu carpeta MisGastos/.'
+              : state.autoDownloadTxt
+                ? 'Se descargó el archivo actualizado en tu teléfono.'
+                : 'Guardado en tu dispositivo. Toca abajo si quieres descargar el archivo.'}
+          </p>
           <div class="receipt-box">
             <div class="section-sub mono" style="margin:0 0 8px">📁 MisGastos/${escapeHtml(sanitizeFolderName(cat.name))}/gastos.txt</div>
-            <div class="row-between" style="padding:8px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border)">
+            <div class="row-between" style="padding:10px 0;border-top:1px solid var(--glass-border);border-bottom:1px solid var(--glass-border)">
               <div style="min-width:0">
                 <div style="font-size:15px;font-weight:700">${escapeHtml(cat.emoji)} ${escapeHtml(e.item)}</div>
                 <div class="section-sub">${formatDateHuman(e.date)}${e.time ? ' · ' + e.time : ''}${e.note ? ' · ' + escapeHtml(e.note) : ''}</div>
               </div>
-              <div style="font-size:19px;font-weight:700" class="tabular">${formatMoney(e.amount)}</div>
+              <div style="font-size:20px;font-weight:750" class="tabular">${formatMoney(e.amount)}</div>
             </div>
             <div class="row-between" style="margin-top:8px;font-size:12px">
               <span style="color:var(--text-muted)">Total en «${escapeHtml(cat.name)}» (${catItems.length} reg.)</span>
@@ -705,17 +943,27 @@
             </div>
           </div>
           <div class="two-col" style="margin-top:16px">
-            <button id="btn-add-another" type="button" class="btn btn-primary">+ Registrar otro gasto</button>
-            <button id="btn-view-saved-folder" type="button" class="btn btn-secondary">Abrir «${escapeHtml(cat.name)}»</button>
+            <button id="btn-add-another" type="button" class="btn btn-primary">+ Registrar otro</button>
+            <button id="btn-view-saved-folder" type="button" class="btn btn-secondary">Ver «${escapeHtml(cat.name)}»</button>
           </div>
           <button id="btn-download-just-saved" type="button" class="btn-link" style="margin-top:14px">
-            Descargar archivo de «${escapeHtml(cat.name)}» (.txt) en mi teléfono
+            Guardar archivo .txt de «${escapeHtml(cat.name)}» en mi teléfono
           </button>
         </div>
       </section>`;
   }
 
   function bindRegistrarEvents() {
+    // First-time setup card
+    const btnAllow = document.getElementById('btn-setup-allow');
+    if (btnAllow) btnAllow.addEventListener('click', requestFolderAccessAndCreate);
+    const btnSkip = document.getElementById('btn-setup-skip');
+    if (btnSkip) btnSkip.addEventListener('click', () => { state.setupDone = true; saveState(); render(); });
+    const btnAutoDl = document.getElementById('btn-setup-autodl');
+    if (btnAutoDl) btnAutoDl.addEventListener('click', () => { state.autoDownloadTxt = !state.autoDownloadTxt; saveState(); render(); });
+    const btnStart = document.getElementById('btn-setup-start');
+    if (btnStart) btnStart.addEventListener('click', () => { state.setupDone = true; saveState(); render(); });
+
     document.querySelectorAll('[data-pick-cat]').forEach((b) => b.addEventListener('click', () => {
       selectedCatId = b.dataset.pickCat;
       draftItem = ''; draftAmount = ''; draftNote = ''; draftDate = todayISO();
@@ -769,7 +1017,7 @@
     const cat = getCategory(selectedCatId);
     const item = draftItem.trim() || cat.name;
     if (isNaN(amount) || amount <= 0) {
-      if (errEl) { errEl.textContent = 'Ingresa un monto mayor a 0 para guardar tu gasto.'; errEl.classList.remove('hidden'); }
+      if (errEl) { errEl.textContent = 'Ingresa un monto mayor a 0.'; errEl.classList.remove('hidden'); }
       const a = document.getElementById('input-amount'); if (a) a.focus();
       return;
     }
@@ -786,7 +1034,13 @@
     };
     state.expenses.unshift(expense);
     saveState();
-    if (directoryHandle) await syncCategoryToLinkedFolder(expense.categoryId);
+
+    if (appDirHandle && dirPermissionState === 'granted') {
+      await syncCategoryToLinkedFolder(expense.categoryId);
+    } else if (state.autoDownloadTxt) {
+      downloadSingleFolder(expense.categoryId, 'txt');
+    }
+
     lastSavedExpense = expense;
     regStep = 3;
     render();
@@ -801,7 +1055,7 @@
       return `
         <section class="fade-in stack">
           <div class="row-between">
-            <button id="btn-close-folder" type="button" class="btn btn-secondary btn-sm">← Todas las carpetas</button>
+            <button id="btn-close-folder" type="button" class="btn btn-secondary btn-sm">← Carpetas</button>
             <div class="row">
               <button id="btn-add-in-folder" type="button" class="btn btn-primary btn-sm">+ Agregar</button>
               <button id="btn-dl-folder-txt" type="button" class="btn btn-outline btn-sm">.txt</button>
@@ -810,20 +1064,20 @@
           </div>
           <div class="card row-between">
             <div class="row grow" style="min-width:0">
-              <span style="font-size:30px">${escapeHtml(cat.emoji)}</span>
+              <div class="cat-badge">${escapeHtml(cat.emoji)}</div>
               <div style="min-width:0">
                 <div class="section-sub mono" style="margin:0;overflow:hidden;text-overflow:ellipsis">MisGastos/${escapeHtml(sanitizeFolderName(cat.name))}/gastos.txt</div>
-                <h2 class="section-title" style="font-size:16px">${escapeHtml(cat.name)}</h2>
+                <h2 class="section-title" style="font-size:17px">${escapeHtml(cat.name)}</h2>
               </div>
             </div>
             <div style="text-align:right">
-              <div style="font-size:18px;font-weight:700" class="tabular">${formatMoney(sum)}</div>
+              <div style="font-size:19px;font-weight:750" class="tabular">${formatMoney(sum)}</div>
               <div class="section-sub">${items.length} ${items.length === 1 ? 'compra' : 'compras'}</div>
             </div>
           </div>
           <div class="list-card">
             <div class="list-header"><span>Compras guardadas</span><span style="color:var(--text-muted);font-weight:400">Compra + precio</span></div>
-            ${items.length === 0 ? '<div style="padding:24px;text-align:center;font-size:12px;color:var(--text-muted)">Aún no hay gastos en esta carpeta.</div>' : items.map((e) => `
+            ${items.length === 0 ? '<div style="padding:26px;text-align:center;font-size:12px;color:var(--text-muted)">Aún no hay gastos en esta carpeta.</div>' : items.map((e) => `
               <div class="list-item">
                 <div class="grow" style="min-width:0">
                   <div class="list-title">${escapeHtml(e.item)}</div>
@@ -836,7 +1090,7 @@
               </div>`).join('')}
           </div>
           <details class="list-card">
-            <summary style="padding:12px 16px;font-size:12px;font-weight:600;cursor:pointer">📄 Vista previa del archivo gastos.txt</summary>
+            <summary style="padding:12px 16px;font-size:12px;font-weight:650;cursor:pointer">📄 Vista previa de gastos.txt</summary>
             <pre class="preview-pre mono">${escapeHtml(buildFolderTxt(cat, items))}</pre>
           </details>
         </section>`;
@@ -847,7 +1101,7 @@
       <section class="fade-in stack">
         <div class="row-between">
           <div>
-            <h2 class="section-title">Tus carpetas de gastos</h2>
+            <h2 class="section-title">Tus carpetas</h2>
             <p class="section-sub">Total en MisGastos/: <strong style="color:var(--text)" class="tabular">${formatMoney(totalAll)}</strong></p>
           </div>
           <div class="row">
@@ -864,16 +1118,16 @@
               <button type="button" class="cat-card" data-open-folder="${escapeHtml(cat.id)}">
                 <div class="row-between" style="width:100%">
                   <div class="row grow" style="min-width:0">
-                    <span class="cat-emoji">${escapeHtml(cat.emoji)}</span>
+                    <div class="cat-badge">${escapeHtml(cat.emoji)}</div>
                     <div style="min-width:0">
                       <div class="cat-name">${escapeHtml(cat.name)}</div>
                       <div class="cat-meta mono">/${escapeHtml(sanitizeFolderName(cat.name))}/</div>
                     </div>
                   </div>
-                  <span class="cat-meta tabular">${items.length} ítems</span>
+                  <span class="cat-meta tabular">${items.length}</span>
                 </div>
                 <div class="row-between" style="width:100%">
-                  <strong class="tabular" style="font-size:16px">${formatMoney(sum)}</strong>
+                  <strong class="tabular" style="font-size:17px">${formatMoney(sum)}</strong>
                   <span class="cat-meta tabular">${pct}%</span>
                 </div>
                 <div class="bar-bg"><div class="bar-fill" style="width:${pct}%;background:var(${cat.colorVar || '--c1'})"></div></div>
@@ -896,7 +1150,7 @@
       const target = state.expenses.find((x) => x.id === b.dataset.delId);
       state.expenses = state.expenses.filter((x) => x.id !== b.dataset.delId);
       saveState();
-      if (directoryHandle && target) await syncCategoryToLinkedFolder(target.categoryId);
+      if (appDirHandle && dirPermissionState === 'granted' && target) await syncCategoryToLinkedFolder(target.categoryId);
       render();
       showToast('Gasto eliminado');
     }));
@@ -917,26 +1171,26 @@
     return `
       <section class="fade-in stack">
         <div class="row-between">
-          <h2 class="section-title">Resumen de gastos</h2>
-          <select id="select-month" class="select" style="width:auto;padding:7px 10px;font-size:12px">
+          <h2 class="section-title">Resumen</h2>
+          <select id="select-month" class="select" style="width:auto;padding:7px 12px;font-size:12px;border-radius:999px">
             ${months.map((m) => `<option value="${m}" ${m === summaryMonth ? 'selected' : ''}>${escapeHtml(formatMonthHuman(m))}</option>`).join('')}
           </select>
         </div>
         <div class="kpi-grid">
-          <div class="card"><div class="section-sub">${summaryMonth === 'all' ? 'Total acumulado' : 'Total del mes'}</div><div style="font-size:18px;font-weight:700;margin-top:4px" class="tabular">${formatMoney(total)}</div></div>
-          <div class="card"><div class="section-sub">Gastado hoy</div><div style="font-size:18px;font-weight:700;margin-top:4px" class="tabular">${formatMoney(todaySum)}</div></div>
-          <div class="card kpi-span"><div class="section-sub">Mayor gasto</div><div style="font-size:14px;font-weight:700;margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${top ? `${escapeHtml(top.cat.emoji)} ${escapeHtml(top.cat.name)}` : '—'}</div></div>
+          <div class="card"><div class="section-sub">${summaryMonth === 'all' ? 'Acumulado' : 'Este mes'}</div><div style="font-size:19px;font-weight:750;margin-top:4px" class="tabular">${formatMoney(total)}</div></div>
+          <div class="card"><div class="section-sub">Hoy</div><div style="font-size:19px;font-weight:750;margin-top:4px" class="tabular">${formatMoney(todaySum)}</div></div>
+          <div class="card kpi-span"><div class="section-sub">Mayor gasto</div><div style="font-size:15px;font-weight:700;margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${top ? `${escapeHtml(top.cat.emoji)} ${escapeHtml(top.cat.name)}` : '—'}</div></div>
         </div>
         <div class="card stack">
-          <h3 style="margin:0;font-size:14px">¿En qué se va más tu dinero?</h3>
-          ${byCat.length === 0 ? `<div style="padding:20px;text-align:center"><p class="section-sub">No hay gastos en este período.</p>${state.expenses.length === 0 ? '<button id="btn-demo-resumen" type="button" class="btn-link" style="margin-top:8px">Cargar ejemplos para probar</button>' : ''}</div>`
+          <h3 style="margin:0;font-size:14px">Distribución por carpeta</h3>
+          ${byCat.length === 0 ? `<div style="padding:20px;text-align:center"><p class="section-sub">Sin gastos en este período.</p>${state.expenses.length === 0 ? '<button id="btn-demo-resumen" type="button" class="btn-link" style="margin-top:8px">Cargar ejemplos</button>' : ''}</div>`
           : byCat.map(({ cat, sum }) => `
             <div>
-              <div class="row-between" style="font-size:12px;margin-bottom:4px">
+              <div class="row-between" style="font-size:12px;margin-bottom:5px">
                 <span>${escapeHtml(cat.emoji)} ${escapeHtml(cat.name)}</span>
                 <span class="tabular"><strong>${formatMoney(sum)}</strong> <span style="color:var(--text-muted)">(${total > 0 ? Math.round((sum / total) * 100) : 0}%)</span></span>
               </div>
-              <div class="bar-bg"><div class="bar-fill" style="width:${Math.max(4, Math.round((sum / maxSum) * 100))}%;background:var(${cat.colorVar || '--c1'})"></div></div>
+              <div class="bar-bg"><div class="bar-fill" style="width:${Math.max(5, Math.round((sum / maxSum) * 100))}%;background:var(${cat.colorVar || '--c1'})"></div></div>
             </div>`).join('')}
         </div>
         ${recent.length ? `
@@ -947,7 +1201,7 @@
               return `
                 <div class="list-item">
                   <div class="row grow" style="min-width:0">
-                    <span style="font-size:20px">${escapeHtml(cat.emoji)}</span>
+                    <div class="cat-badge" style="width:36px;height:36px;font-size:18px;border-radius:12px">${escapeHtml(cat.emoji)}</div>
                     <div style="min-width:0">
                       <div class="list-title">${escapeHtml(e.item)}</div>
                       <div class="list-sub">${escapeHtml(cat.name)} · ${formatDateHuman(e.date)}</div>
@@ -970,29 +1224,59 @@
     return `
       <section class="fade-in stack">
         <div>
-          <h2 class="section-title">Archivos en tu teléfono</h2>
-          <p class="section-sub">Tus gastos se guardan en este dispositivo y puedes exportarlos en carpetas reales (.ZIP), texto, Excel o respaldo.</p>
+          <h2 class="section-title">Archivos y carpeta</h2>
+          <p class="section-sub">Conecta una carpeta automática para que todo se guarde solo.</p>
         </div>
+
+        <!-- Automatic Folder Card -->
         <div class="card stack">
-          <div class="row-between"><h3 style="margin:0;font-size:14px">1. Guardar en tu teléfono</h3><span class="section-sub tabular">${state.expenses.length} registros</span></div>
-          <button id="btn-export-zip" type="button" class="btn btn-primary btn-full">📦 Descargar carpeta completa (.ZIP)</button>
-          <p class="section-sub" style="margin:0">Incluye subcarpetas por categoría (ej. <code class="mono">Transporte/gastos.txt</code>, <code class="mono">Comida/gastos.txt</code>), hoja Excel y respaldo JSON.</p>
-          <div class="three-col">
-            <button id="btn-export-txt" type="button" class="btn btn-secondary btn-sm">📄 Texto (.txt)</button>
-            <button id="btn-export-csv" type="button" class="btn btn-secondary btn-sm">📊 Excel (.csv)</button>
-            <button id="btn-export-json" type="button" class="btn btn-secondary btn-sm">💾 Respaldo (.json)</button>
+          <div class="row-between">
+            <h3 style="margin:0;font-size:15px">📁 Carpeta automática <span class="mono">MisGastos/</span></h3>
+            ${dirPermissionState === 'granted' ? '<span style="font-size:12px;color:var(--success);font-weight:700">● Conectada</span>' : ''}
           </div>
-          <button id="btn-share-zip" type="button" class="btn btn-outline btn-sm">↗ Compartir o guardar en Archivos / Drive</button>
+          <p class="section-sub" style="margin:0;line-height:1.5">
+            ${dirPermissionState === 'granted' && appDirHandle
+              ? `Todo lo que registras se guarda solo dentro de <strong class="mono">MisGastos/</strong> en carpetas por categoría (<span class="mono">Transporte/gastos.txt</span>, <span class="mono">Comida/gastos.txt</span>, etc.).`
+              : supportsDir
+                ? 'Toca el botón, elige dónde guardarla (ej. Documentos) y la app creará automáticamente la carpeta <strong>MisGastos/</strong> con todas tus subcarpetas.'
+                : 'En este navegador móvil no se permite acceso directo a carpetas, pero puedes activar la descarga rápida o bajar el archivo .ZIP con todas tus carpetas.'}
+          </p>
+          ${dirPermissionState === 'granted' && appDirHandle ? `
+            <div class="two-col">
+              <button id="btn-sync-now" type="button" class="btn btn-primary btn-sm">Actualizar carpeta ahora</button>
+              <button id="btn-unlink-folder" type="button" class="btn btn-outline btn-sm">Desvincular carpeta</button>
+            </div>
+          ` : dirPermissionState === 'prompt' && baseDirHandle ? `
+            <div class="two-col">
+              <button id="btn-reconnect-now" type="button" class="btn btn-primary btn-sm">Reconectar MisGastos/</button>
+              <button id="btn-unlink-folder" type="button" class="btn btn-outline btn-sm">Elegir otra</button>
+            </div>
+          ` : supportsDir ? `
+            <button id="btn-link-folder" type="button" class="btn btn-primary btn-full">Permitir acceso y crear carpeta</button>
+          ` : ''}
+          <div class="toggle-row">
+            <div style="min-width:0">
+              <div style="font-size:13px;font-weight:650">Auto-descargar al registrar</div>
+              <div class="section-sub" style="margin:0">Baja el archivo .txt de la categoría cada vez que guardas</div>
+            </div>
+            <button id="btn-toggle-autodl" type="button" class="switch ${state.autoDownloadTxt ? 'on' : ''}" aria-label="Auto-descargar archivo"></button>
+          </div>
         </div>
+
+        <!-- Export Card -->
         <div class="card stack">
-          <h3 style="margin:0;font-size:14px">2. Enlazar carpeta directa (auto-guardado)</h3>
-          <p class="section-sub" style="margin:0">${supportsDir ? 'Elige una carpeta de tu dispositivo para que cada gasto actualice automáticamente su archivo gastos.txt.' : 'Tu navegador usará descarga directa (.ZIP / .txt / .csv) para guardar el archivo en Descargas o Archivos.'}</p>
-          ${directoryHandle
-            ? `<div class="row-between" style="padding:10px;border-radius:10px;background:var(--bg);border:1px solid var(--border);font-size:12px"><span>✓ Conectada: <strong>${escapeHtml(directoryHandle.name)}</strong></span><button id="btn-sync-now" type="button" class="btn-link">Sincronizar</button></div>`
-            : `<button id="btn-link-folder" type="button" class="btn btn-secondary btn-sm" ${supportsDir ? '' : 'disabled'}>📁 Elegir carpeta del dispositivo</button>`}
+          <div class="row-between"><h3 style="margin:0;font-size:14px">Descargar o compartir</h3><span class="section-sub tabular">${state.expenses.length} registros</span></div>
+          <button id="btn-export-zip" type="button" class="btn btn-secondary btn-full">📦 Descargar carpeta completa (.ZIP)</button>
+          <div class="three-col">
+            <button id="btn-export-txt" type="button" class="btn btn-outline btn-sm">📄 .txt</button>
+            <button id="btn-export-csv" type="button" class="btn btn-outline btn-sm">📊 Excel .csv</button>
+            <button id="btn-export-json" type="button" class="btn btn-outline btn-sm">💾 Respaldo</button>
+          </div>
+          <button id="btn-share-zip" type="button" class="btn btn-outline btn-sm">↗ Compartir / Guardar en Drive o Archivos</button>
         </div>
+
+        <!-- Preferences -->
         <div class="card stack">
-          <h3 style="margin:0;font-size:14px">3. Cargar archivo y moneda</h3>
           <div class="two-col">
             <div>
               <label for="select-currency" class="field-label-muted">Moneda</label>
@@ -1002,22 +1286,26 @@
               <button id="btn-import-file" type="button" class="btn btn-outline" style="width:100%">📂 Importar archivo</button>
             </div>
           </div>
-          <div class="row-between" style="padding-top:10px;border-top:1px solid var(--border)">
-            <button id="btn-load-demo-2" type="button" class="btn-link">Cargar gastos de ejemplo</button>
-            <button id="btn-clear-all" type="button" class="btn-link btn-link-danger">Borrar todos los datos</button>
+          <div class="row-between" style="padding-top:10px;border-top:1px solid var(--glass-border)">
+            <button id="btn-load-demo-2" type="button" class="btn-link">Cargar ejemplos</button>
+            <button id="btn-clear-all" type="button" class="btn-link btn-link-danger">Borrar todo</button>
           </div>
         </div>
       </section>`;
   }
 
   function bindArchivosEvents() {
+    const bl = document.getElementById('btn-link-folder'); if (bl) bl.addEventListener('click', requestFolderAccessAndCreate);
+    const br = document.getElementById('btn-reconnect-now'); if (br) br.addEventListener('click', requestReconnectFolder);
+    const bu = document.getElementById('btn-unlink-folder'); if (bu) bu.addEventListener('click', unlinkFolder);
+    const bs = document.getElementById('btn-sync-now'); if (bs) bs.addEventListener('click', async () => { await syncAllToLinkedFolder(true); showToast('Carpeta MisGastos actualizada'); });
+    const ta = document.getElementById('btn-toggle-autodl'); if (ta) ta.addEventListener('click', () => { state.autoDownloadTxt = !state.autoDownloadTxt; saveState(); render(); showToast(state.autoDownloadTxt ? 'Auto-descarga activada' : 'Auto-descarga desactivada'); });
+
     document.getElementById('btn-export-zip').addEventListener('click', downloadFoldersZip);
     document.getElementById('btn-export-txt').addEventListener('click', downloadTxtAll);
     document.getElementById('btn-export-csv').addEventListener('click', downloadCsvAll);
     document.getElementById('btn-export-json').addEventListener('click', downloadJsonBackup);
     document.getElementById('btn-share-zip').addEventListener('click', shareBackupFile);
-    const bl = document.getElementById('btn-link-folder'); if (bl) bl.addEventListener('click', linkRealFolder);
-    const bs = document.getElementById('btn-sync-now'); if (bs) bs.addEventListener('click', async () => { await syncAllToLinkedFolder(); showToast('Carpetas sincronizadas'); });
     document.getElementById('select-currency').addEventListener('change', (e) => { state.currency = e.target.value; saveState(); render(); showToast(`Moneda: ${state.currency}`); });
     document.getElementById('btn-import-file').addEventListener('click', () => document.getElementById('file-import-input').click());
     document.getElementById('btn-load-demo-2').addEventListener('click', loadSampleData);
@@ -1034,8 +1322,8 @@
     let pickedEmoji = '📁';
     openModal(`
       <div class="stack">
-        <div class="row-between"><h3 style="margin:0;font-size:16px">Nueva carpeta de gasto</h3><button id="modal-close" type="button" class="icon-btn">✕</button></div>
-        <div><label for="new-cat-name" class="field-label">Nombre de la carpeta</label><input id="new-cat-name" class="input" type="text" placeholder="Ej: Gimnasio, Café, Viajes..." /></div>
+        <div class="row-between"><h3 style="margin:0;font-size:17px">Nueva carpeta</h3><button id="modal-close" type="button" class="icon-btn">✕</button></div>
+        <div><label for="new-cat-name" class="field-label">Nombre</label><input id="new-cat-name" class="input" type="text" placeholder="Ej: Gimnasio, Café, Viajes..." /></div>
         <div><div class="field-label">Icono</div><div class="chips" style="margin-top:0">${EMOJI_CHOICES.map((em, i) => `<button type="button" data-emoji="${em}" class="emoji-btn ${i === 0 ? 'active' : ''}">${em}</button>`).join('')}</div></div>
         <button id="btn-create-cat" type="button" class="btn btn-primary btn-full">Crear carpeta</button>
       </div>`);
@@ -1044,11 +1332,14 @@
       pickedEmoji = b.dataset.emoji;
       document.querySelectorAll('[data-emoji]').forEach((x) => x.classList.toggle('active', x === b));
     }));
-    document.getElementById('btn-create-cat').addEventListener('click', () => {
+    document.getElementById('btn-create-cat').addEventListener('click', async () => {
       const name = document.getElementById('new-cat-name').value.trim();
       if (!name) return;
-      state.categories.push({ id: 'cat_' + Date.now(), name, emoji: pickedEmoji, colorVar: `--c${(state.categories.length % 6) + 1}`, suggestions: [] });
-      saveState(); closeModal(); render(); showToast(`Carpeta «${name}» creada`);
+      const newCat = { id: 'cat_' + Date.now(), name, emoji: pickedEmoji, colorVar: `--c${(state.categories.length % 6) + 1}`, suggestions: [] };
+      state.categories.push(newCat);
+      saveState();
+      if (appDirHandle && dirPermissionState === 'granted') await syncCategoryToLinkedFolder(newCat.id);
+      closeModal(); render(); showToast(`Carpeta «${name}» creada`);
     });
     setTimeout(() => document.getElementById('new-cat-name').focus(), 50);
   }
@@ -1056,16 +1347,19 @@
   function openConfirmClearModal() {
     openModal(`
       <div class="stack">
-        <h3 style="margin:0;font-size:16px">¿Borrar todos los gastos?</h3>
-        <p class="section-sub" style="margin:0">Se eliminarán los ${state.expenses.length} registros guardados en este dispositivo. Descarga un respaldo antes si quieres conservarlos.</p>
+        <h3 style="margin:0;font-size:17px">¿Borrar todos los gastos?</h3>
+        <p class="section-sub" style="margin:0">Se eliminarán los ${state.expenses.length} registros guardados.</p>
         <div class="two-col">
           <button id="modal-cancel" type="button" class="btn btn-secondary">Cancelar</button>
-          <button id="modal-confirm-del" type="button" class="btn btn-danger">Sí, borrar todo</button>
+          <button id="modal-confirm-del" type="button" class="btn btn-danger">Sí, borrar</button>
         </div>
       </div>`);
     document.getElementById('modal-cancel').addEventListener('click', closeModal);
-    document.getElementById('modal-confirm-del').addEventListener('click', () => {
-      state.expenses = []; saveState(); closeModal(); render(); showToast('Todos los gastos fueron borrados');
+    document.getElementById('modal-confirm-del').addEventListener('click', async () => {
+      state.expenses = [];
+      saveState();
+      if (appDirHandle && dirPermissionState === 'granted') await syncAllToLinkedFolder(false);
+      closeModal(); render(); showToast('Todos los gastos fueron borrados');
     });
   }
 
@@ -1077,12 +1371,13 @@
   }));
   document.getElementById('btn-quick-save').addEventListener('click', () => { activeTab = 'archivos'; render(); });
   document.getElementById('modal-backdrop').addEventListener('click', closeModal);
-  document.getElementById('btn-unlink-folder').addEventListener('click', () => { directoryHandle = null; updateLinkedBanner(); showToast('Carpeta desvinculada'); });
   document.getElementById('file-import-input').addEventListener('change', (e) => { if (e.target.files && e.target.files[0]) handleFileImport(e.target.files[0]); e.target.value = ''; });
 
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
+  // Initial render + check for previously granted folder handle in IndexedDB
   render();
+  restoreSavedFolder();
 })();

@@ -1,11 +1,11 @@
 {
   "name": "MisGastos — Registro y Carpetas",
   "short_name": "MisGastos",
-  "description": "Registra tus gastos en 2 pasos y guárdalos en carpetas y archivos en tu teléfono.",
+  "description": "Registra tus gastos en 2 pasos con diseño Liquid Glass y guárdalos automáticamente en tu carpeta MisGastos.",
   "start_url": "./index.html",
   "display": "standalone",
-  "background_color": "#f6f7f5",
-  "theme_color": "#0f766e",
+  "background_color": "#eef4f6",
+  "theme_color": "#0d9488",
   "lang": "es",
   "icons": [
     {
